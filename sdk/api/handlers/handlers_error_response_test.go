@@ -3,7 +3,6 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -419,6 +420,18 @@ func TestBuildErrorResponseBodyWithError_RequestTimeoutIsServerError(t *testing.
 	}
 	if payload.Error.Message != "upstream request timeout" {
 		t.Fatalf("message = %q, want upstream request timeout", payload.Error.Message)
+	}
+}
+
+func TestBuildErrorResponseBody_CompactsPrettyPrintedJSON(t *testing.T) {
+	prettyJSON := "{\n  \"error\": {\n    \"code\": 500,\n    \"message\": \"Internal error encountered.\",\n    \"status\": \"INTERNAL\"\n  }\n}"
+	body := BuildErrorResponseBody(http.StatusInternalServerError, prettyJSON)
+	if strings.Contains(string(body), "\n") {
+		t.Fatalf("expected compacted JSON without newlines for SSE compatibility, got:\n%s", string(body))
+	}
+	expected := `{"error":{"code":500,"message":"Internal error encountered.","status":"INTERNAL"}}`
+	if string(body) != expected {
+		t.Fatalf("body = %s, want %s", string(body), expected)
 	}
 }
 
@@ -909,6 +922,17 @@ func TestStatusFromErrorMapsContextStatuses(t *testing.T) {
 	}
 }
 
+func TestExecutionErrorMessage_UnsupportedPartKeepsNameAnd400(t *testing.T) {
+	err := &translatorcommon.UnsupportedPartError{Type: "container_upload"}
+	msg := ExecutionErrorMessage(err)
+	if msg == nil || msg.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %v", msg)
+	}
+	if msg.Error == nil || !strings.Contains(msg.Error.Error(), "container_upload") {
+		t.Fatalf("part name lost: %v", msg.Error)
+	}
+}
+
 func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -920,5 +944,42 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 
 	if recorder.Code != clienterror.StatusClientClosedRequest {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
+	}
+}
+
+type explicitSchedulerRejectStubError struct {
+	base       *coreauth.Error
+	body       string
+	retryAfter string
+}
+
+func (e *explicitSchedulerRejectStubError) Error() string                      { return e.body }
+func (e *explicitSchedulerRejectStubError) Unwrap() error                      { return e.base }
+func (e *explicitSchedulerRejectStubError) StatusCode() int                    { return e.base.HTTPStatus }
+func (e *explicitSchedulerRejectStubError) IsExplicitSchedulerRejection() bool { return true }
+func (e *explicitSchedulerRejectStubError) SafeResponseHeaders() http.Header {
+	if e.retryAfter == "" {
+		return nil
+	}
+	return http.Header{"Retry-After": []string{e.retryAfter}}
+}
+
+func TestEnrichAuthSelectionError_LeavesExplicitSchedulerRejectionUntouched(t *testing.T) {
+	err := &explicitSchedulerRejectStubError{
+		base: &coreauth.Error{
+			Code:       "auth_unavailable",
+			Message:    "Plan quota exhausted",
+			HTTPStatus: http.StatusTooManyRequests,
+		},
+		body:       `{"error":{"code":"usage_limit_reached","type":"usage_limit_reached","message":"Plan quota exhausted"}}`,
+		retryAfter: "3600",
+	}
+
+	if isAuthSelectionUnavailable(err) {
+		t.Fatal("isAuthSelectionUnavailable() = true, want false for explicit scheduler rejection")
+	}
+	out := enrichAuthSelectionError(err, []string{"codex"}, "synthetic-quota-model")
+	if out != err {
+		t.Fatalf("enrichAuthSelectionError() modified explicit scheduler rejection: got %T (%v)", out, out)
 	}
 }
