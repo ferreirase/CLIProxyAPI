@@ -15,6 +15,7 @@ services:
     environment:
       DEPLOY: ${DEPLOY:-}
       MANAGEMENT_PASSWORD: ${MANAGEMENT_PASSWORD:-}
+      TZ: ${TZ:-Asia/Shanghai}
     ports:
       - "8317:8317"
       - "8085:8085"
