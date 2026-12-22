@@ -34,7 +34,7 @@ services:
       - litellm
 
 networks:
-  # Shared with LiteLLM so it can call http://cli-proxy-api:8317/v1 directly.
+  # Shared with LiteLLM so it can reach http://cli-proxy-api:8317/v1 directly.
   litellm:
     name: ai-hub-litellm-bxkmvv_default
     external: true
